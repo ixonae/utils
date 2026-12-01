@@ -285,12 +285,17 @@ $("applyExifBtn").addEventListener("click", async () => {
     return;
   }
 
-  const exifData = buildExifBytes(fields);
-  if (!exifData) return;
-
-  const canvas = createCanvasFromImage(originalImage);
-  const jpegBuf = await canvasToJpegArrayBuffer(canvas, 0.95);
-  const result = insertExifIntoJpeg(jpegBuf, exifData);
+  let result;
+  try {
+    const exifData = buildExifBytes(fields);
+    if (!exifData) return;
+    const canvas = createCanvasFromImage(originalImage);
+    const jpegBuf = await canvasToJpegArrayBuffer(canvas, 0.95);
+    result = insertExifIntoJpeg(jpegBuf, exifData);
+  } catch (error) {
+    alert(error.message);
+    return;
+  }
 
   const blob = new Blob([result], { type: "image/jpeg" });
   if (resultDataURL?.startsWith("blob:")) URL.revokeObjectURL(resultDataURL);
@@ -350,7 +355,13 @@ $("decodeExifBtn").addEventListener("click", () => {
     return;
   }
 
-  const exif = parseExifFromJpeg(new Uint8Array(originalFileBytes));
+  let exif;
+  try {
+    exif = parseExifFromJpeg(originalFileBytes);
+  } catch {
+    showDecodeResult("The JPEG contains invalid EXIF metadata.");
+    return;
+  }
 
   if (exif && (exif.artist || exif.copyright || exif.userComment)) {
     let output = "";

@@ -1,211 +1,323 @@
-/**
- * Removes all APP1/EXIF segments from a JPEG byte array by walking segment
- * markers and skipping any APP1 segment whose payload starts with the "Exif"
- * signature. All other segments (and the SOS/image data) are preserved.
- *
- * @param {Uint8Array} jpegBytes - Raw JPEG file bytes.
- * @returns {Uint8Array} A new JPEG byte array with all EXIF APP1 segments removed.
- */
+const exifWriterJpeg =
+  typeof module !== "undefined" && module.exports
+    ? require("../../shared/utils/jpeg-metadata.js")
+    : JpegMetadata;
+
+/** Remove every EXIF segment while preserving other JPEG metadata. */
 function stripAllExif(jpegBytes) {
-  const result = [jpegBytes[0], jpegBytes[1]]; // FF D8
-  let i = 2;
-  while (i < jpegBytes.length - 1) {
-    if (jpegBytes[i] !== 0xff) break;
-    const marker = jpegBytes[i + 1];
-    if (marker === 0xd9 || marker === 0xda) {
-      for (let j = i; j < jpegBytes.length; j++) result.push(jpegBytes[j]);
-      break;
-    }
-    const segLen = (jpegBytes[i + 2] << 8) | jpegBytes[i + 3];
-    if (
-      marker === 0xe1 &&
-      jpegBytes[i + 4] === 0x45 &&
-      jpegBytes[i + 5] === 0x78 &&
-      jpegBytes[i + 6] === 0x69 &&
-      jpegBytes[i + 7] === 0x66
-    ) {
-      // Skip this EXIF APP1 segment
-      i += 2 + segLen;
-    } else {
-      for (let j = i; j < i + 2 + segLen; j++) result.push(jpegBytes[j]);
-      i += 2 + segLen;
-    }
-  }
-  return new Uint8Array(result);
+  return exifWriterJpeg.rewrite(jpegBytes, (segment) =>
+    exifWriterJpeg.isExif(jpegBytes, segment) ? null : undefined,
+  );
 }
 
+const jfifIdentifier = [0x4a, 0x46, 0x49, 0x46, 0x00];
+const adobeIdentifier = [0x41, 0x64, 0x6f, 0x62, 0x65];
+// JFIF 1.01, unitless density, no embedded thumbnail.
+const jfifColorMarker = Uint8Array.of(
+  0xff,
+  0xe0,
+  0,
+  16,
+  ...jfifIdentifier,
+  1,
+  1,
+  0,
+  0,
+  1,
+  0,
+  1,
+  0,
+  0,
+);
+
+function stripJfifMetadata(bytes, payload) {
+  const density = new DataView(bytes.buffer, bytes.byteOffset + payload + 8, 4);
+  const horizontal = density.getUint16(0);
+  const vertical = density.getUint16(2);
+  if (horizontal === 0 || vertical === 0 || horizontal === vertical) {
+    return jfifColorMarker;
+  }
+
+  let divisor = horizontal;
+  let remainder = vertical;
+  while (remainder !== 0) {
+    [divisor, remainder] = [remainder, divisor % remainder];
+  }
+  const marker = jfifColorMarker.slice();
+  const aspect = new DataView(marker.buffer, 12, 4);
+  aspect.setUint16(0, horizontal / divisor);
+  aspect.setUint16(2, vertical / divisor);
+  return marker;
+}
+
+/** Remove JPEG application metadata, comments, and data after the image. */
+function stripJpegMetadata(jpegBytes) {
+  return exifWriterJpeg.rewrite(
+    jpegBytes,
+    ({ marker, payload, end }) => {
+      // Rebuild color interpretation markers without resolution, flags or thumbnails.
+      if (
+        marker === 0xe0 &&
+        end - payload >= 14 &&
+        jfifIdentifier.every(
+          (byte, index) => jpegBytes[payload + index] === byte,
+        )
+      ) {
+        return stripJfifMetadata(jpegBytes, payload);
+      }
+      if (
+        marker === 0xee &&
+        end - payload >= 12 &&
+        adobeIdentifier.every(
+          (byte, index) => jpegBytes[payload + index] === byte,
+        )
+      ) {
+        const transform = jpegBytes[payload + 11];
+        if (transform <= 2)
+          return Uint8Array.of(
+            0xff,
+            0xee,
+            0,
+            14,
+            ...adobeIdentifier,
+            0,
+            100,
+            0,
+            0,
+            0,
+            0,
+            transform,
+          );
+      }
+      if ((marker >= 0xe0 && marker <= 0xef) || marker === 0xfe) return null;
+    },
+    { trailer: "discard" },
+  );
+}
+
+/** Remove selected EXIF tag keys from every EXIF segment. */
+function stripSelectedTags(jpegBytes, tagKeysToRemove, options) {
+  return editExif(
+    jpegBytes,
+    (entry) =>
+      tagKeysToRemove.has(entry.key) ||
+      (options?.stillOnly && entry.tagId === tiffXmpTag),
+    options,
+  );
+}
+
+const tiffXmpTag = 0x02bc;
+// TIFF containers for XMP, IPTC, and Photoshop image resources, respectively.
+const locationMetadataTags = new Set([tiffXmpTag, 0x83bb, 0x8649]);
+
+/** Remove GPS directories, XMP (including extended XMP), and IPTC. */
+function stripGpsMetadata(jpegBytes, options) {
+  return editExif(
+    jpegBytes,
+    (entry) =>
+      entry.subIFD?.ifdName === "GPSIFD" ||
+      locationMetadataTags.has(entry.tagId),
+    { ...options, removeLocationMetadata: true },
+  );
+}
+
+function editExif(
+  jpegBytes,
+  removeEntry,
+  { stillOnly = false, removeLocationMetadata = false } = {},
+) {
+  const photoshopEdits = removeLocationMetadata
+    ? exifWriterJpeg.photoshopLocationEdits(jpegBytes)
+    : null;
+  return exifWriterJpeg.rewrite(
+    jpegBytes,
+    (segment) => {
+      if (removeLocationMetadata && exifWriterJpeg.isJumbf(jpegBytes, segment))
+        throw new exifWriterJpeg.JumbfMetadataError();
+      if (photoshopEdits?.has(segment.start))
+        return photoshopEdits.get(segment.start);
+      if (removeLocationMetadata) {
+        const jfxx = cleanJfxxThumbnail(jpegBytes, segment);
+        if (jfxx) return jfxx;
+      }
+      if (
+        (stillOnly || removeLocationMetadata) &&
+        exifWriterJpeg.isXmp(jpegBytes, segment)
+      ) {
+        return null;
+      }
+      if (stillOnly && exifWriterJpeg.isMediaIndex(jpegBytes, segment))
+        return null;
+      if (exifWriterJpeg.isExif(jpegBytes, segment)) {
+        return editExifSegment(
+          exifWriterJpeg.exifTiff(jpegBytes, segment),
+          removeEntry,
+          removeLocationMetadata,
+        );
+      }
+    },
+    { trailer: stillOnly ? "discard" : "reject" },
+  );
+}
+
+const jfxxIdentifier = [0x4a, 0x46, 0x58, 0x58, 0x00];
+const jfxxJpegThumbnail = 0x10;
+
 /**
- * Strip selected tags from the EXIF data in a JPEG.
- * tagKeysToRemove is a Set of strings like "IFD0:0x013B" or "ExifIFD:0x9286".
- *
- * Strategy: rebuild the entire TIFF structure excluding the specified tags.
- * This preserves byte order and all tags not in the removal set.
+ * Remove application metadata from a JPEG-coded JFXX thumbnail, which can
+ * carry its own EXIF. Returns the rebuilt APP0 segment, or undefined when the
+ * segment is not such a thumbnail or holds no metadata.
  */
-function stripSelectedTags(jpegBytes, tagKeysToRemove) {
-  const seg = findExifSegment(jpegBytes);
-  if (!seg) return jpegBytes;
+function cleanJfxxThumbnail(bytes, { marker, payload, end }) {
+  const header = jfxxIdentifier.length + 1;
+  if (
+    marker !== 0xe0 ||
+    end - payload <= header ||
+    !jfxxIdentifier.every((byte, index) => bytes[payload + index] === byte) ||
+    bytes[payload + jfxxIdentifier.length] !== jfxxJpegThumbnail
+  ) {
+    return undefined;
+  }
+  const original = bytes.subarray(payload + header, end);
+  const cleaned = stripJpegMetadata(original);
+  if (cleaned === original) return undefined;
+  const length = 2 + header + cleaned.length;
+  return Uint8Array.from([
+    0xff,
+    0xe0,
+    length >> 8,
+    length & 0xff,
+    ...bytes.subarray(payload, payload + header),
+    ...cleaned,
+  ]);
+}
 
-  const { tiffOffset, segmentOffset, segmentLength } = seg;
-  const tiffData = jpegBytes.slice(tiffOffset);
-  const view = new DataView(tiffData.buffer, tiffData.byteOffset);
-  const bigEndian = view.getUint16(0) === 0x4d4d;
+function editExifSegment(tiff, removeEntry, removeLocationMetadata) {
+  const { ifd0, ifd1, littleEndian, ranges } = exifWriterJpeg.readTiff(tiff);
+  let changed = false;
 
-  const g16 = (off) =>
-    bigEndian ? view.getUint16(off) : view.getUint16(off, true);
-  const g32 = (off) =>
-    bigEndian ? view.getUint32(off) : view.getUint32(off, true);
-
-  const TYPE_SIZES = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
-
-  /**
-   * Reads all entries from an IFD (Image File Directory) at the given TIFF
-   * offset, including sub-IFD pointers for ExifIFD, GPSIFD, and InteropIFD.
-   *
-   * @param {number} offset - Byte offset within the TIFF data where the IFD starts.
-   * @param {string} ifdName - Logical name of the IFD (e.g. "IFD0", "ExifIFD").
-   * @returns {{entries: Array, nextIFDOffset: number, ifdName: string}|Array}
-   *   An object containing the parsed entries, the offset of the next linked
-   *   IFD (0 if none), and the IFD name. Returns an empty array if the
-   *   offset is out of bounds or the entry count is invalid.
-   */
-  function readIFDEntries(offset, ifdName) {
-    if (offset < 0 || offset + 2 > tiffData.length) return [];
-
-    const count = g16(offset);
-    if (count === 0 || count > 500) return [];
-
+  function filterDirectory(directory) {
     const entries = [];
-    for (let i = 0; i < count; i++) {
-      const entryOff = offset + 2 + i * 12;
-      if (entryOff + 12 > tiffData.length) break;
-
-      const tagId = g16(entryOff);
-      const type = g16(entryOff + 2);
-      const cnt = g32(entryOff + 4);
-      const typeSize = TYPE_SIZES[type] || 1;
-      const totalBytes = cnt * typeSize;
-
-      let valueBytes;
-      if (totalBytes <= 4) {
-        valueBytes = tiffData.slice(entryOff + 8, entryOff + 12);
+    for (const entry of directory.entries) {
+      if (removeEntry(entry)) {
+        changed = true;
+      } else if (entry.subIFD) {
+        const subIFD = filterDirectory(entry.subIFD);
+        if (subIFD.entries.length > 0) entries.push({ ...entry, subIFD });
       } else {
-        const dataOff = g32(entryOff + 8);
-        valueBytes = tiffData.slice(dataOff, dataOff + totalBytes);
-      }
-
-      // Check for sub-IFD pointers
-      let subIFD = null;
-      let subIFDName = null;
-      if (tagId === 0x8769) {
-        subIFDName = "ExifIFD";
-        subIFD = readIFDEntries(g32(entryOff + 8), "ExifIFD");
-      } else if (tagId === 0x8825) {
-        subIFDName = "GPSIFD";
-        subIFD = readIFDEntries(g32(entryOff + 8), "GPSIFD");
-      } else if (tagId === 0xa005) {
-        subIFDName = "InteropIFD";
-        subIFD = readIFDEntries(g32(entryOff + 8), "InteropIFD");
-      }
-
-      const key = `${ifdName}:0x${tagId.toString(16).padStart(4, "0")}`;
-
-      entries.push({
-        tagId,
-        type,
-        count: cnt,
-        valueBytes,
-        totalBytes,
-        ifdName,
-        key,
-        subIFD,
-        subIFDName,
-      });
-    }
-
-    // Next IFD pointer
-    const nextPtr = offset + 2 + count * 12;
-    let nextIFDOffset = 0;
-    if (nextPtr + 4 <= tiffData.length) {
-      nextIFDOffset = g32(nextPtr);
-    }
-
-    return { entries, nextIFDOffset, ifdName };
-  }
-
-  const ifd0Offset = g32(4);
-  const ifd0 = readIFDEntries(ifd0Offset, "IFD0");
-  if (!ifd0?.entries) return jpegBytes;
-
-  let ifd1 = null;
-  if (ifd0.nextIFDOffset > 0 && ifd0.nextIFDOffset < tiffData.length) {
-    ifd1 = readIFDEntries(ifd0.nextIFDOffset, "IFD1");
-  }
-
-  /**
-   * Recursively filters IFD entries, removing those whose keys are present
-   * in the tagKeysToRemove set. Sub-IFD pointers are also dropped if all of
-   * their child entries were removed.
-   *
-   * @param {{entries: Array, ifdName: string}} ifd - The IFD object to filter.
-   * @returns {{entries: Array, ifdName: string}|null} A new IFD object with
-   *   only the retained entries, or null if the input is invalid.
-   */
-  function filterEntries(ifd) {
-    if (!ifd?.entries) return null;
-
-    const filtered = [];
-    for (const entry of ifd.entries) {
-      if (entry.subIFD) {
-        // Filter sub-IFD entries
-        const filteredSub = filterEntries(entry.subIFD);
-        if (filteredSub && filteredSub.entries.length > 0) {
-          filtered.push({ ...entry, subIFD: filteredSub });
-        }
-        // If all sub-IFD entries removed, drop the pointer too
-        continue;
-      }
-
-      if (!tagKeysToRemove.has(entry.key)) {
-        filtered.push(entry);
+        const { valueOffset, totalBytes } = entry;
+        const valueBytes = tiff.subarray(valueOffset, valueOffset + totalBytes);
+        entries.push({ ...entry, valueBytes });
       }
     }
-    return { ...ifd, entries: filtered };
+    return { entries, ifdName: directory.ifdName };
   }
 
-  const filteredIfd0 = filterEntries(ifd0);
-  const filteredIfd1 = ifd1 ? filterEntries(ifd1) : null;
+  const primary = filterDirectory(ifd0);
+  const thumbnail = ifd1 ? filterDirectory(ifd1) : null;
+  // Location cleanup must also inspect an embedded thumbnail for metadata.
+  const thumbnailData =
+    thumbnail && (changed || removeLocationMetadata)
+      ? prepareThumbnail(tiff, thumbnail, littleEndian, ranges)
+      : null;
+  // Leave segments that need no rewrite untouched, even with shared values.
+  if (!changed && !thumbnailData?.cleanedThumbnail) return undefined;
+  if (countAllEntries(primary) + countAllEntries(thumbnail) === 0) return null;
+  // Shared or overlapping ranges can carry removed values into retained tags.
+  exifWriterJpeg.validateTiffRanges(ranges);
 
-  // Check if all tags were removed
-  const totalRemaining =
-    countAllEntries(filteredIfd0) +
-    (filteredIfd1 ? countAllEntries(filteredIfd1) : 0);
-  if (totalRemaining === 0) {
-    return stripAllExif(jpegBytes);
+  return exifWriterJpeg.encodeExif(
+    rebuildTiff(!littleEndian, primary, thumbnail, thumbnailData?.imageData),
+  );
+}
+
+/** Collect the image bytes referenced by the retained thumbnail fields. */
+function prepareThumbnail(tiff, directory, littleEndian, ranges) {
+  const imageData = [];
+  const jpegOffset = 0x0201; // JPEGInterchangeFormat
+  const stripOffsets = 0x0111;
+  const view = new DataView(tiff.buffer, tiff.byteOffset, tiff.byteLength);
+  function readNumber(entry, index) {
+    return entry.type === 3
+      ? view.getUint16(entry.valueOffset + index * 2, littleEndian)
+      : view.getUint32(entry.valueOffset + index * 4, littleEndian);
   }
 
-  // Rebuild the TIFF data
-  const newTiff = rebuildTiff(bigEndian, filteredIfd0, filteredIfd1);
+  for (const [offsetTag, lengthTag] of [
+    [jpegOffset, 0x0202],
+    [stripOffsets, 0x0117],
+  ]) {
+    const offsets = directory.entries.filter(
+      (entry) => entry.tagId === offsetTag,
+    );
+    const lengths = directory.entries.filter(
+      (entry) => entry.tagId === lengthTag,
+    );
+    if (offsets.length === 0 || lengths.length === 0) {
+      // A selected field may leave its companion without any image data.
+      if (offsets.length > 0 || lengths.length > 0) {
+        directory.entries = directory.entries.filter(
+          (entry) => entry.tagId !== offsetTag && entry.tagId !== lengthTag,
+        );
+      }
+      continue;
+    }
+    const [offsetEntry] = offsets;
+    const [lengthEntry] = lengths;
+    const jpeg = offsetTag === jpegOffset;
+    if (
+      offsets.length !== 1 ||
+      lengths.length !== 1 ||
+      offsetEntry.count === 0 ||
+      offsetEntry.count !== lengthEntry.count ||
+      (jpeg &&
+        (offsetEntry.count !== 1 ||
+          offsetEntry.type !== 4 ||
+          lengthEntry.type !== 4)) ||
+      [offsetEntry, lengthEntry].some(({ type }) => type !== 3 && type !== 4)
+    ) {
+      throw new Error("Invalid EXIF thumbnail fields.");
+    }
+    const blocks = [];
+    for (let index = 0; index < offsetEntry.count; index++) {
+      const start = readNumber(offsetEntry, index);
+      const size = readNumber(lengthEntry, index);
+      const end = start + size;
+      if (size === 0 || end > tiff.length)
+        throw new Error("Invalid EXIF thumbnail range.");
+      ranges.push([start, end]);
+      blocks.push(tiff.subarray(start, end));
+    }
+    offsetEntry.valueBytes = new Uint8Array(offsetEntry.totalBytes);
+    imageData.push({ offsetEntry, lengthEntry, blocks, jpeg });
+  }
 
-  // Build new APP1 segment
-  const exifHeader = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]); // "Exif\0\0"
-  const app1DataLen = 2 + exifHeader.length + newTiff.length;
-  const newApp1 = new Uint8Array(2 + app1DataLen);
-  newApp1[0] = 0xff;
-  newApp1[1] = 0xe1;
-  newApp1[2] = (app1DataLen >> 8) & 0xff;
-  newApp1[3] = app1DataLen & 0xff;
-  newApp1.set(exifHeader, 4);
-  newApp1.set(newTiff, 4 + exifHeader.length);
+  const jpegThumbnail = imageData.find((image) => image.jpeg);
+  const cleanedThumbnail = jpegThumbnail
+    ? cleanJpegThumbnail(jpegThumbnail, littleEndian)
+    : false;
+  return { imageData, cleanedThumbnail };
+}
 
-  // Replace old APP1 with new one
-  const before = jpegBytes.slice(0, segmentOffset);
-  const after = jpegBytes.slice(segmentOffset + segmentLength);
-  const result = new Uint8Array(before.length + newApp1.length + after.length);
-  result.set(before, 0);
-  result.set(newApp1, before.length);
-  result.set(after, before.length + newApp1.length);
-
-  return result;
+function cleanJpegThumbnail(image, littleEndian) {
+  // Embedded JPEGs may contain their own application metadata in some files.
+  const original = image.blocks[0];
+  const cleaned = stripJpegMetadata(original);
+  if (
+    cleaned === original ||
+    (cleaned.length === original.length &&
+      cleaned.every((byte, index) => byte === original[index]))
+  ) {
+    return false;
+  }
+  image.blocks[0] = cleaned;
+  image.lengthEntry.valueBytes = new Uint8Array(4);
+  new DataView(image.lengthEntry.valueBytes.buffer).setUint32(
+    0,
+    cleaned.length,
+    littleEndian,
+  );
+  return true;
 }
 
 /**
@@ -444,10 +556,33 @@ function createTiffWriters(bigEndian, out) {
  * @returns {Uint8Array} The serialized TIFF byte structure ready to be
  *   embedded in an APP1 segment.
  */
-function rebuildTiff(bigEndian, ifd0, ifd1) {
+function rebuildTiff(bigEndian, ifd0, ifd1, imageData = []) {
   const { ifdsToWrite, subIFDFixups, ifd1Idx } = collectIFDs(ifd0, ifd1);
-  const { ifdOffsets, dataBlocks, totalSize } = calculateOffsets(ifdsToWrite);
+  const {
+    ifdOffsets,
+    dataBlocks,
+    totalSize: metadataSize,
+  } = calculateOffsets(ifdsToWrite);
+  let totalSize = metadataSize;
+  const thumbnailBlocks = [];
+  for (const { offsetEntry, blocks } of imageData) {
+    const { w16, w32 } = createTiffWriters(
+      bigEndian,
+      new DataView(offsetEntry.valueBytes.buffer),
+    );
+    const short = offsetEntry.type === 3;
+    blocks.forEach((bytes, index) => {
+      totalSize += totalSize % 2;
+      const writeOffset = short ? w16 : w32;
+      writeOffset(index * (short ? 2 : 4), totalSize);
+      thumbnailBlocks.push({ bytes, offset: totalSize });
+      totalSize += bytes.length;
+    });
+  }
 
+  if (totalSize > exifWriterJpeg.maxTiffSize) {
+    throw new Error("EXIF data exceeds the JPEG segment limit.");
+  }
   const buf = new ArrayBuffer(totalSize);
   const u8 = new Uint8Array(buf);
   const { w16, w32 } = createTiffWriters(bigEndian, new DataView(buf));
@@ -471,6 +606,7 @@ function rebuildTiff(bigEndian, ifd0, ifd1) {
       ctx,
     );
   }
+  for (const { bytes, offset } of thumbnailBlocks) u8.set(bytes, offset);
 
   return new Uint8Array(buf);
 }
@@ -478,7 +614,9 @@ function rebuildTiff(bigEndian, ifd0, ifd1) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     stripAllExif,
+    stripJpegMetadata,
     stripSelectedTags,
+    stripGpsMetadata,
     countAllEntries,
     collectIFDs,
     calculateOffsets,

@@ -31,7 +31,7 @@
                         <button class="btn btn-danger" id="btn-strip-gps">Strip GPS</button>
                         <button class="btn btn-danger" id="btn-strip-all">Strip All</button>
                     </div>
-                    <p class="field-hint">Check the tags you want to remove, then click "Strip Checked". Or use the quick actions.</p>
+                    <p class="field-hint">Rows for the same EXIF tag share a selection across segments. Strip GPS removes EXIF GPS, XMP, IPTC, and Photoshop thumbnails. Strip All also removes color profiles and appended media.</p>
                 </div>
 
                 <div class="result-info" id="result-info" style="display: none;"></div>
@@ -64,6 +64,7 @@
     <!-- Shared -->
     <script src="../../shared/utils/dom.js"></script>
     <script src="../../shared/utils/image.js"></script>
+    <script src="../../shared/utils/jpeg-metadata.js"></script>
     <script src="../../shared/components/header.js"></script>
     <script src="../../shared/components/footer.js"></script>
     <script src="../../shared/components/upload-zone.js"></script>

@@ -1,5 +1,7 @@
-// TIFF type sizes: index = type ID, value = byte size per component
-const _EXIF__EXIF_TYPE_SIZES = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8];
+const exifReaderJpeg =
+  typeof module !== "undefined" && module.exports
+    ? require("../../shared/utils/jpeg-metadata.js")
+    : JpegMetadata;
 // Type names for display
 const _EXIF__EXIF_TYPE_NAMES = [
   "",
@@ -18,36 +20,20 @@ const _EXIF__EXIF_TYPE_NAMES = [
 ];
 
 /**
- * Find the APP1 EXIF segment in a JPEG.
- * Returns { offset, length } of the full APP1 segment (including FF E1 marker),
- * and tiffOffset (start of TIFF header within the JPEG byte array).
+ * Find the first APP1 EXIF segment in a JPEG.
+ * Returns segmentOffset and segmentLength for the full segment, plus tiffOffset.
  */
 function findExifSegment(jpeg) {
   if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return null;
 
-  let i = 2;
-  while (i < jpeg.length - 1) {
-    if (jpeg[i] !== 0xff) break;
-    const marker = jpeg[i + 1];
-    if (marker === 0xd9 || marker === 0xda) break;
-    const segLen = (jpeg[i + 2] << 8) | jpeg[i + 3];
-
-    if (
-      marker === 0xe1 &&
-      jpeg[i + 4] === 0x45 &&
-      jpeg[i + 5] === 0x78 &&
-      jpeg[i + 6] === 0x69 &&
-      jpeg[i + 7] === 0x66 &&
-      jpeg[i + 8] === 0x00 &&
-      jpeg[i + 9] === 0x00
-    ) {
+  for (const segment of exifReaderJpeg.segments(jpeg)) {
+    if (exifReaderJpeg.isExif(jpeg, segment)) {
       return {
-        segmentOffset: i,
-        segmentLength: 2 + segLen,
-        tiffOffset: i + 10,
+        segmentOffset: segment.start,
+        segmentLength: segment.end - segment.start,
+        tiffOffset: segment.payload + 6,
       };
     }
-    i += 2 + segLen;
   }
   return null;
 }
@@ -132,31 +118,46 @@ function formatUndefined(value, tagName, decoder) {
   return `[${value.length} bytes]`;
 }
 
-/**
- * Parse all EXIF tags from a JPEG Uint8Array.
- * Returns an array of tag objects with: { tagId, ifd, name, group, typeName, value, displayValue, rawOffset, rawLength }
- */
-function parseAllExifTags(jpegBytes) {
-  const seg = findExifSegment(jpegBytes);
-  if (!seg) return [];
-
-  const { tiffOffset } = seg;
-  const view = new DataView(
-    jpegBytes.buffer,
-    jpegBytes.byteOffset + tiffOffset,
-  );
-  const bigEndian = view.getUint16(0) === 0x4d4d;
-
-  const g16 = (off) =>
-    bigEndian ? view.getUint16(off) : view.getUint16(off, true);
-  const g32 = (off) =>
-    bigEndian ? view.getUint32(off) : view.getUint32(off, true);
-  const gs16 = (off) =>
-    bigEndian ? view.getInt16(off) : view.getInt16(off, true);
-  const gs32 = (off) =>
-    bigEndian ? view.getInt32(off) : view.getInt32(off, true);
-
+// Limit decoding and table work across the entire file, independently of the writer.
+function inspectExifTags(
+  jpegBytes,
+  { maxBytes = 256 * 1024, maxTags = 500 } = {},
+) {
   const tags = [];
+  let limited = false;
+  let unsupportedTypes = false;
+  if (jpegBytes[0] !== 0xff || jpegBytes[1] !== 0xd8)
+    return { tags, limited, unsupportedTypes };
+
+  let remaining = maxBytes;
+  for (const segment of exifReaderJpeg.segments(jpegBytes)) {
+    if (limited || !exifReaderJpeg.isExif(jpegBytes, segment)) continue;
+    const tiff = exifReaderJpeg.exifTiff(jpegBytes, segment);
+    if (tiff.length > remaining || tags.length >= maxTags) {
+      limited = true;
+    } else {
+      remaining -= tiff.length;
+      const directories = exifReaderJpeg.readTiff(tiff, {
+        skipUnsupportedTypes: true,
+      });
+      unsupportedTypes ||= directories.unsupportedTypes;
+      limited = !readExifTags(tiff, directories, tags, maxTags);
+    }
+  }
+  return { tags, limited, unsupportedTypes };
+}
+
+/** Read the visible EXIF tags. Raw offsets are relative to the TIFF header. */
+function parseAllExifTags(jpegBytes) {
+  return inspectExifTags(jpegBytes).tags;
+}
+
+function readExifTags(bytes, { ifd0, ifd1, littleEndian }, tags, maxTags) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const g16 = (off) => view.getUint16(off, littleEndian);
+  const g32 = (off) => view.getUint32(off, littleEndian);
+  const gs16 = (off) => view.getInt16(off, littleEndian);
+  const gs32 = (off) => view.getInt32(off, littleEndian);
   const decoder = new TextDecoder("utf-8", { fatal: false });
 
   /**
@@ -166,10 +167,7 @@ function parseAllExifTags(jpegBytes) {
    * @returns {Uint8Array} The sliced byte range.
    */
   function readBytes(valOffset, count) {
-    return jpegBytes.slice(
-      tiffOffset + valOffset,
-      tiffOffset + valOffset + count,
-    );
+    return bytes.slice(valOffset, valOffset + count);
   }
 
   /**
@@ -195,7 +193,7 @@ function parseAllExifTags(jpegBytes) {
    */
   function readSignedBytes(valOffset, count) {
     const toSigned = (v) => (v > 127 ? v - 256 : v);
-    if (count === 1) return toSigned(jpegBytes[tiffOffset + valOffset]);
+    if (count === 1) return toSigned(bytes[valOffset]);
     return Array.from(readBytes(valOffset, count), toSigned);
   }
 
@@ -211,13 +209,9 @@ function parseAllExifTags(jpegBytes) {
   function readValue(type, count, valOffset) {
     switch (type) {
       case 1:
-        return readSingleOrArray(
-          count,
-          1,
-          (off) => jpegBytes[tiffOffset + off],
-          valOffset,
-        ); // BYTE
+        return readSingleOrArray(count, 1, (off) => bytes[off], valOffset); // BYTE
       case 2:
+      case exifReaderJpeg.utf8Type:
         return readAscii(valOffset, count);
       case 3:
         return readSingleOrArray(count, 2, g16, valOffset); // SHORT
@@ -250,7 +244,7 @@ function parseAllExifTags(jpegBytes) {
    * @returns {string} The human-readable display string.
    */
   function formatValue(value, type, tagName) {
-    if (type === 2) return String(value);
+    if (type === 2 || type === exifReaderJpeg.utf8Type) return String(value);
     if (type === 7) return formatUndefined(value, tagName, decoder);
     if (type === 5 || type === 10) {
       if (value.length === 1) return formatRational(value[0], tagName);
@@ -264,104 +258,45 @@ function parseAllExifTags(jpegBytes) {
     return String(value);
   }
 
-  const SUB_IFD_NAMES = {
-    0x8769: "ExifIFD",
-    0x8825: "GPSIFD",
-    0xa005: "InteropIFD",
-  };
-
-  /**
-   * Parses a single 12-byte IFD entry. If the tag is a known sub-IFD pointer
-   * (ExifIFD, GPSIFD, or InteropIFD), recursively reads that sub-IFD and
-   * returns null. Otherwise, reads and formats the tag value and returns
-   * a tag object.
-   * @param {number} entryOff - Byte offset of the 12-byte IFD entry.
-   * @param {string} ifdName - Name of the containing IFD (e.g. "IFD0", "ExifIFD").
-   * @returns {Object|null} A parsed tag object, or null for sub-IFD pointers and invalid types.
-   */
-  function readIFDEntry(entryOff, ifdName) {
-    const tagId = g16(entryOff);
-    const type = g16(entryOff + 2);
-    const cnt = g32(entryOff + 4);
-
-    if (type < 1 || type > 12) return null;
-
-    const subIfdName = SUB_IFD_NAMES[tagId];
-    if (subIfdName) {
-      readIFD(g32(entryOff + 8), subIfdName);
-      return null;
+  function appendTags(directory) {
+    for (const entry of directory.entries) {
+      if (entry.subIFD) {
+        if (!appendTags(entry.subIFD)) return false;
+        continue;
+      }
+      if (tags.length >= maxTags) return false;
+      const {
+        tagId,
+        type,
+        count,
+        valueOffset,
+        entryOffset,
+        totalBytes,
+        ifdName,
+      } = entry;
+      const dictEntry = lookupTag(tagId, ifdName);
+      const value = readValue(type, count, valueOffset);
+      tags.push({
+        tagId,
+        ifd: ifdName,
+        name: dictEntry?.name ?? `Tag_0x${tagId.toString(16).padStart(4, "0")}`,
+        group: ifdName === "GPSIFD" ? "GPS" : (dictEntry?.group ?? "Other"),
+        type,
+        typeName:
+          type === exifReaderJpeg.utf8Type
+            ? "UTF-8"
+            : _EXIF__EXIF_TYPE_NAMES[type],
+        count,
+        value,
+        displayValue: formatValue(value, type, dictEntry?.name ?? ""),
+        rawEntryOffset: entryOffset,
+        rawValueOffset: valueOffset,
+        rawLength: totalBytes,
+      });
     }
-
-    const totalBytes = cnt * (_EXIF__EXIF_TYPE_SIZES[type] || 1);
-    const valOffset = totalBytes > 4 ? g32(entryOff + 8) : entryOff + 8;
-    const dictEntry = lookupTag(tagId, ifdName);
-
-    let value, displayValue;
-    try {
-      value = readValue(type, cnt, valOffset);
-      displayValue = formatValue(value, type, dictEntry?.name ?? "");
-    } catch {
-      displayValue = `[error reading ${totalBytes} bytes]`;
-      value = null;
-    }
-
-    return {
-      tagId,
-      ifd: ifdName,
-      name: dictEntry?.name ?? `Tag_0x${tagId.toString(16).padStart(4, "0")}`,
-      group: dictEntry?.group ?? "Other",
-      type,
-      typeName: _EXIF__EXIF_TYPE_NAMES[type] || "UNKNOWN",
-      count: cnt,
-      value,
-      displayValue,
-      rawEntryOffset: entryOff,
-      rawValueOffset: valOffset,
-      rawLength: totalBytes,
-    };
+    return true;
   }
-
-  /**
-   * Iterates all entries in an IFD (Image File Directory), parsing each
-   * 12-byte entry and pushing valid tag objects to the result array.
-   * Skips IFDs with out-of-bounds offsets or unreasonable entry counts.
-   * @param {number} offset - Byte offset of the IFD within the TIFF data.
-   * @param {string} ifdName - Name for this IFD (e.g. "IFD0", "IFD1", "ExifIFD").
-   */
-  function readIFD(offset, ifdName) {
-    if (offset < 0 || offset + 2 > view.byteLength) return;
-
-    let count;
-    try {
-      count = g16(offset);
-    } catch {
-      return;
-    }
-    if (count === 0 || count > 500) return;
-
-    for (let i = 0; i < count; i++) {
-      const entryOff = offset + 2 + i * 12;
-      if (entryOff + 12 > view.byteLength) break;
-
-      const entry = readIFDEntry(entryOff, ifdName);
-      if (entry) tags.push(entry);
-    }
-  }
-
-  const ifd0Offset = g32(4);
-  readIFD(ifd0Offset, "IFD0");
-
-  // Check for IFD1 (thumbnail)
-  const ifd0Count = g16(ifd0Offset);
-  const ifd1Pointer = ifd0Offset + 2 + ifd0Count * 12;
-  if (ifd1Pointer + 4 <= view.byteLength) {
-    const ifd1Offset = g32(ifd1Pointer);
-    if (ifd1Offset > 0 && ifd1Offset < view.byteLength) {
-      readIFD(ifd1Offset, "IFD1");
-    }
-  }
-
-  return tags;
+  return appendTags(ifd0) && (!ifd1 || appendTags(ifd1));
 }
 
 if (typeof module !== "undefined" && module.exports) {
@@ -372,7 +307,8 @@ if (typeof module !== "undefined" && module.exports) {
     formatRational,
     formatUndefined,
     parseAllExifTags,
-    _EXIF__EXIF_TYPE_SIZES,
+    inspectExifTags,
+    _EXIF__EXIF_TYPE_SIZES: exifReaderJpeg.typeSizes,
     _EXIF__EXIF_TYPE_NAMES,
   };
 }

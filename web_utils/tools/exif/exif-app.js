@@ -3,8 +3,11 @@ renderFooter($("app-footer"));
 
 let originalBytes = null;
 let parsedTags = [];
+let displayLimited = false;
+let exifUnreadable = false;
 let resultBytes = null;
 let _previewUrl = null;
+let uploadId = 0;
 
 // Upload zone
 createUploadZone($("upload-container"), {
@@ -19,35 +22,56 @@ createUploadZone($("upload-container"), {
  * @param {File} file - The uploaded file from the upload zone.
  */
 async function handleFile(file) {
-  const buf = await file.arrayBuffer();
-  originalBytes = new Uint8Array(buf);
-  resultBytes = null;
+  const id = ++uploadId;
+  originalBytes = null;
+  parsedTags = [];
+  displayLimited = false;
+  exifUnreadable = false;
+  clearResult();
+  hideMessage();
+  $("actions-panel").style.display = "none";
+  clearPreview();
+  renderTagTable();
+  updateSummary();
 
-  $("btn-download").style.display = "none";
-  $("result-info").style.display = "none";
+  let bytes;
+  try {
+    bytes = new Uint8Array(await file.arrayBuffer());
+  } catch {
+    if (id === uploadId) showMessage("Unable to read the selected file.");
+    return;
+  }
+  if (id !== uploadId) return;
 
-  // Check if JPEG
-  if (originalBytes[0] !== 0xff || originalBytes[1] !== 0xd8) {
-    showMessage(
-      "This file does not appear to be a JPEG. EXIF metadata is primarily found in JPEG files.",
-    );
-    parsedTags = [];
-    renderTagTable();
-    updateSummary();
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) {
+    showMessage("This file does not appear to be a JPEG.");
     return;
   }
 
-  parsedTags = parseAllExifTags(originalBytes);
-
-  if (parsedTags.length === 0) {
-    showMessage("No EXIF metadata found in this image.");
-  } else {
-    hideMessage();
+  originalBytes = bytes;
+  try {
+    ({
+      tags: parsedTags,
+      limited: displayLimited,
+      unsupportedTypes: exifUnreadable,
+    } = inspectExifTags(bytes));
+    if (exifUnreadable)
+      showMessage(
+        "Some EXIF fields use unsupported types. Use Strip All to remove them.",
+      );
+  } catch {
+    exifUnreadable = true;
+    showMessage(
+      "Some JPEG metadata could not be read. Use Strip All to remove it.",
+    );
   }
 
   renderTagTable();
   updateSummary();
-  showPreview(originalBytes, "image/jpeg");
+  $("actions-panel").style.display = "";
+  $("btn-strip-selected").disabled = exifUnreadable || parsedTags.length === 0;
+  $("btn-strip-gps").disabled = exifUnreadable;
+  showPreview(bytes, "image/jpeg");
 }
 
 /**
@@ -75,13 +99,12 @@ function renderTagTable() {
   const container = $("tag-table-container");
 
   if (parsedTags.length === 0) {
-    container.innerHTML =
-      '<div class="placeholder-msg">Upload a JPEG to view its EXIF data</div>';
-    $("actions-panel").style.display = "none";
+    const message = originalBytes
+      ? "No EXIF tags to display"
+      : "Upload a JPEG to view its EXIF data";
+    container.innerHTML = '<div class="placeholder-msg">' + message + "</div>";
     return;
   }
-
-  $("actions-panel").style.display = "";
 
   // Group tags
   const groups = {};
@@ -151,11 +174,19 @@ function renderTagTable() {
   html += "</tbody></table>";
   container.innerHTML = html;
 
-  // Select all checkbox
-  $("selectAll").addEventListener("change", function (e) {
-    container.querySelectorAll(".tag-checkbox").forEach((cb) => {
-      cb.checked = e.target.checked;
-    });
+  const selectAll = $("selectAll");
+  const checkboxes = [...container.querySelectorAll(".tag-checkbox")];
+  container.querySelector("table").addEventListener("change", ({ target }) => {
+    for (const checkbox of checkboxes) {
+      if (target === selectAll || target.dataset.key === checkbox.dataset.key) {
+        checkbox.checked = target.checked;
+      }
+    }
+    const selected = checkboxes.filter((checkbox) => checkbox.checked).length;
+    selectAll.checked = selected === checkboxes.length;
+    selectAll.indeterminate = selected > 0 && selected < checkboxes.length;
+    $("btn-strip-selected").disabled = exifUnreadable || selected === 0;
+    clearResult();
   });
 }
 
@@ -179,8 +210,17 @@ function escapeHtml(str) {
  */
 function updateSummary() {
   const summary = $("tag-summary");
+  if (displayLimited) {
+    summary.textContent =
+      parsedTags.length + " EXIF tags shown. Display limit reached.";
+    return;
+  }
   if (parsedTags.length === 0) {
     summary.textContent = "No tags loaded";
+    return;
+  }
+  if (exifUnreadable) {
+    summary.textContent = parsedTags.length + " EXIF tags shown";
     return;
   }
 
@@ -192,46 +232,59 @@ function updateSummary() {
 
 // --- Actions ---
 $("btn-strip-selected").addEventListener("click", function () {
-  if (!originalBytes) return;
-  const unchecked = getUncheckedKeys();
-  if (unchecked.size === 0) {
-    alert(
-      'All tags are selected (checked). Uncheck the tags you want to keep, or use "Strip All".',
-    );
-    return;
-  }
-
   const checked = getCheckedKeys();
-  if (checked.size === 0) return;
-
-  resultBytes = stripSelectedTags(originalBytes, checked);
-  showResultInfo();
+  if (checked.size > 0)
+    applyCleanup((bytes, options) =>
+      stripSelectedTags(bytes, checked, options),
+    );
 });
 
 $("btn-strip-gps").addEventListener("click", function () {
-  if (!originalBytes) return;
-
-  const gpsKeys = new Set();
-  for (const tag of parsedTags) {
-    if (tag.group === "GPS") {
-      gpsKeys.add(tag.ifd + ":0x" + tag.tagId.toString(16).padStart(4, "0"));
-    }
-  }
-
-  if (gpsKeys.size === 0) {
-    alert("No GPS tags found in this image.");
-    return;
-  }
-
-  resultBytes = stripSelectedTags(originalBytes, gpsKeys);
-  showResultInfo();
+  applyCleanup(stripGpsMetadata);
 });
 
 $("btn-strip-all").addEventListener("click", function () {
-  if (!originalBytes) return;
-  resultBytes = stripAllExif(originalBytes);
-  showResultInfo();
+  applyCleanup(stripJpegMetadata);
 });
+
+/** Withdraw the cleaned export and show the original image again. */
+function clearResult() {
+  if (resultBytes && originalBytes) showPreview(originalBytes, "image/jpeg");
+  resultBytes = null;
+  $("btn-download").style.display = "none";
+  $("result-info").style.display = "none";
+}
+
+function applyCleanup(cleanup) {
+  if (!originalBytes) return;
+  clearResult();
+  try {
+    let bytes;
+    try {
+      bytes = cleanup(originalBytes);
+    } catch (error) {
+      if (!(error instanceof JpegMetadata.AppendedMediaError)) throw error;
+      if (
+        !confirm(
+          "This JPEG contains appended data, such as a video or HDR gain map. Export a still-only copy? The appended data, XMP, and multi-image metadata will be removed.",
+        )
+      )
+        return;
+      bytes = cleanup(originalBytes, { stillOnly: true });
+    }
+    const remaining = inspectExifTags(bytes);
+    resultBytes = bytes;
+    hideMessage();
+    showResultInfo(remaining);
+  } catch (error) {
+    clearResult();
+    showMessage(
+      error instanceof JpegMetadata.JumbfMetadataError
+        ? error.message
+        : "The file could not be cleaned safely.",
+    );
+  }
+}
 
 $("btn-download").addEventListener("click", function () {
   if (!resultBytes) return;
@@ -256,37 +309,27 @@ function getCheckedKeys() {
   return keys;
 }
 
-/**
- * Returns a Set of unchecked tag keys from the table checkboxes.
- * @returns {Set<string>} The set of "ifd:0xNNNN" keys for all unchecked checkboxes.
- */
-function getUncheckedKeys() {
-  const keys = new Set();
-  document.querySelectorAll(".tag-checkbox:not(:checked)").forEach((cb) => {
-    keys.add(cb.dataset.key);
-  });
-  return keys;
-}
-
-/**
- * Displays before/after tag count comparison after stripping.
- * Re-parses the result bytes, shows the count delta, enables the download
- * button, and refreshes the preview with the stripped image.
- */
-function showResultInfo() {
-  const remainingTags = parseAllExifTags(resultBytes);
-
+/** Display EXIF counts and enable the cleaned download. */
+function showResultInfo({ tags, limited }) {
   const resultInfo = $("result-info");
   resultInfo.style.display = "";
-  resultInfo.innerHTML =
-    "<strong>Before:</strong> " +
-    parsedTags.length +
-    " tags &rarr; <strong>After:</strong> " +
-    remainingTags.length +
-    " tags " +
-    '<span class="result-removed">(' +
-    (parsedTags.length - remainingTags.length) +
-    " removed)</span>";
+  if (exifUnreadable) {
+    resultInfo.textContent =
+      "EXIF removed. The original tag count was unavailable.";
+  } else if (displayLimited || limited) {
+    resultInfo.textContent =
+      "Cleanup complete. The EXIF display limit prevents an exact tag comparison.";
+  } else {
+    resultInfo.innerHTML =
+      "<strong>Before:</strong> " +
+      parsedTags.length +
+      " EXIF tags &rarr; <strong>After:</strong> " +
+      tags.length +
+      " EXIF tags " +
+      '<span class="result-removed">(' +
+      (parsedTags.length - tags.length) +
+      " removed)</span>";
+  }
 
   $("btn-download").style.display = "";
   showPreview(resultBytes, "image/jpeg");
@@ -297,6 +340,12 @@ function showResultInfo() {
  * @param {Uint8Array} bytes - The raw image bytes.
  * @param {string} mime - The MIME type (e.g. 'image/jpeg').
  */
+function clearPreview() {
+  if (_previewUrl) URL.revokeObjectURL(_previewUrl);
+  _previewUrl = null;
+  $("preview-container").innerHTML = "";
+}
+
 function showPreview(bytes, mime) {
   if (_previewUrl) URL.revokeObjectURL(_previewUrl);
   const blob = new Blob([bytes], { type: mime });

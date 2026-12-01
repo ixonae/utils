@@ -1,3 +1,8 @@
+const watermarkJpeg =
+  typeof module !== "undefined" && module.exports
+    ? require("../../shared/utils/jpeg-metadata.js")
+    : JpegMetadata;
+
 /**
  * Builds a TIFF/EXIF byte array from the provided metadata fields.
  *
@@ -193,24 +198,9 @@ function buildExifBytes(fields) {
  * @returns {Uint8Array} A new JPEG byte array with all APP1 segments removed.
  */
 function stripExifFromJpeg(jpeg) {
-  const result = [jpeg[0], jpeg[1]];
-  let i = 2;
-  while (i < jpeg.length - 1) {
-    if (jpeg[i] !== 0xff) break;
-    const marker = jpeg[i + 1];
-    if (marker === 0xd9 || marker === 0xda) {
-      for (let j = i; j < jpeg.length; j++) result.push(jpeg[j]);
-      break;
-    }
-    const segLen = (jpeg[i + 2] << 8) | jpeg[i + 3];
-    if (marker === 0xe1) {
-      i += 2 + segLen;
-    } else {
-      for (let j = i; j < i + 2 + segLen; j++) result.push(jpeg[j]);
-      i += 2 + segLen;
-    }
-  }
-  return new Uint8Array(result);
+  return watermarkJpeg.rewrite(jpeg, ({ marker }) =>
+    marker === 0xe1 ? null : undefined,
+  );
 }
 
 /**
@@ -230,15 +220,7 @@ function insertExifIntoJpeg(jpegArrayBuffer, exifData) {
   const jpeg = new Uint8Array(jpegArrayBuffer);
   if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) throw new Error("Not a JPEG");
 
-  const exifHeader = new Uint8Array([0x45, 0x78, 0x69, 0x66, 0x00, 0x00]);
-  const app1Length = 2 + exifHeader.length + exifData.length;
-  const app1 = new Uint8Array(4 + exifHeader.length + exifData.length);
-  app1[0] = 0xff;
-  app1[1] = 0xe1;
-  app1[2] = (app1Length >> 8) & 0xff;
-  app1[3] = app1Length & 0xff;
-  app1.set(exifHeader, 4);
-  app1.set(exifData, 4 + exifHeader.length);
+  const app1 = watermarkJpeg.encodeExif(exifData);
 
   const cleanJpeg = stripExifFromJpeg(jpeg);
 
@@ -264,93 +246,66 @@ function insertExifIntoJpeg(jpegArrayBuffer, exifData) {
  *   JPEG or contains no EXIF APP1 segment.
  */
 function parseExifFromJpeg(jpegArrayBuffer) {
-  const jpeg = new Uint8Array(jpegArrayBuffer);
+  const jpeg =
+    jpegArrayBuffer instanceof Uint8Array
+      ? jpegArrayBuffer
+      : new Uint8Array(jpegArrayBuffer);
   if (jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return null;
 
-  let i = 2;
-  while (i < jpeg.length - 1) {
-    if (jpeg[i] !== 0xff) break;
-    const marker = jpeg[i + 1];
-    if (marker === 0xd9 || marker === 0xda) break;
-    const segLen = (jpeg[i + 2] << 8) | jpeg[i + 3];
-
-    if (marker === 0xe1) {
-      if (
-        jpeg[i + 4] === 0x45 &&
-        jpeg[i + 5] === 0x78 &&
-        jpeg[i + 6] === 0x69 &&
-        jpeg[i + 7] === 0x66
-      ) {
-        const tiffStart = i + 10;
-        return _parseWmTiffIFD(jpeg, tiffStart);
-      }
+  for (const segment of watermarkJpeg.segments(jpeg)) {
+    if (watermarkJpeg.isExif(jpeg, segment)) {
+      return _parseWmTiffIFD(watermarkJpeg.exifTiff(jpeg, segment));
     }
-    i += 2 + segLen;
   }
   return null;
 }
 
-/**
- * Parses specific EXIF tags from TIFF IFD data.
- *
- * Reads through the IFD entries starting at the given TIFF offset, extracting
- * Artist (0x013B), Copyright (0x8298), and UserComment (0x9286) tags. Supports
- * both big-endian and little-endian TIFF byte orders. Recursively follows
- * ExifIFD sub-IFD pointers (tag 0x8769) to locate tags stored in the Exif
- * sub-IFD.
- *
- * @param {Uint8Array} data - The raw byte array containing the JPEG data.
- * @param {number} tiffStart - The byte offset within data where the TIFF
- *   header begins (immediately after the "Exif\0\0" prefix).
- * @returns {Object} An object with the extracted fields. May contain any
- *   combination of {artist, copyright, userComment} depending on which
- *   tags are present.
- */
-function _parseWmTiffIFD(data, tiffStart) {
-  const view = new DataView(data.buffer, data.byteOffset + tiffStart);
-  const bigEndian = view.getUint16(0) === 0x4d4d;
-  const g16 = (off) =>
-    bigEndian ? view.getUint16(off) : view.getUint16(off, true);
-  const g32 = (off) =>
-    bigEndian ? view.getUint32(off) : view.getUint32(off, true);
-
+/** Extract the watermark fields from validated TIFF entries. */
+function _parseWmTiffIFD(bytes) {
+  const { ifd0 } = watermarkJpeg.readTiff(bytes, {
+    skipUnsupportedTypes: true,
+  });
   const result = {};
   const decoder = new TextDecoder();
+  const textFields = { 0x013b: "artist", 0x8298: "copyright" };
 
-  function readIFD(offset) {
-    const count = g16(offset);
-    for (let i = 0; i < count; i++) {
-      const entryOff = offset + 2 + i * 12;
-      const tag = g16(entryOff);
-      const type = g16(entryOff + 2);
-      const cnt = g32(entryOff + 4);
-      let valOffset = entryOff + 8;
-
-      const totalBytes =
-        cnt * [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8][type] || cnt;
-      if (totalBytes > 4) valOffset = g32(entryOff + 8);
-
-      if (tag === 0x8769) {
-        readIFD(g32(entryOff + 8));
-      } else if (tag === 0x013b) {
-        result.artist = decoder.decode(
-          data.slice(tiffStart + valOffset, tiffStart + valOffset + cnt - 1),
+  function readWatermarkFields(directory) {
+    for (const {
+      tagId,
+      type,
+      valueOffset,
+      totalBytes,
+      subIFD,
+    } of directory.entries) {
+      if (subIFD?.ifdName === "ExifIFD") {
+        readWatermarkFields(subIFD);
+        continue;
+      }
+      const field = textFields[tagId];
+      if (
+        field &&
+        (type === 2 || type === watermarkJpeg.utf8Type) &&
+        totalBytes > 0
+      ) {
+        const value = decoder.decode(
+          bytes.subarray(valueOffset, valueOffset + totalBytes),
         );
-      } else if (tag === 0x8298) {
-        result.copyright = decoder.decode(
-          data.slice(tiffStart + valOffset, tiffStart + valOffset + cnt - 1),
-        );
-      } else if (tag === 0x9286) {
+        result[field] = trimTrailingNuls(value);
+      } else if (tagId === 0x9286 && type === 7 && totalBytes > 8) {
         result.userComment = decoder.decode(
-          data.slice(tiffStart + valOffset + 8, tiffStart + valOffset + cnt),
+          bytes.subarray(valueOffset + 8, valueOffset + totalBytes),
         );
       }
     }
   }
-
-  const ifdOffset = g32(4);
-  readIFD(ifdOffset);
+  readWatermarkFields(ifd0);
   return result;
+}
+
+function trimTrailingNuls(value) {
+  let end = value.length;
+  while (end > 0 && value.codePointAt(end - 1) === 0) end--;
+  return value.slice(0, end);
 }
 
 if (typeof module !== "undefined" && module.exports) {
